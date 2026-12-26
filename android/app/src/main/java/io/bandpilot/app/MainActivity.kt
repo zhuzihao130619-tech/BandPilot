@@ -46,6 +46,8 @@ import io.bandpilot.app.core.LockRecord
 import io.bandpilot.app.core.LockStrategy
 import io.bandpilot.app.core.ModeBackend
 import io.bandpilot.app.core.ProbeResult
+import io.bandpilot.app.core.QmiBackend
+import io.bandpilot.app.core.QmiState
 import io.bandpilot.app.core.RadioCapability
 import io.bandpilot.app.core.RadioInfoLauncher
 import io.bandpilot.app.core.Recommendation
@@ -122,6 +124,12 @@ class MainActivity : AppCompatActivity() {
     private var liveStatus = ""
     private var tab = 0
     private var bandFilter = "ALL"
+    // QMI 锁频段（骁龙）
+    private var qmiState: QmiState? = null
+    private var qmiStatus = "未读取。点「读取当前」经 QMI 读基带频段偏好（需 root）"
+    private val qmiLteSel = mutableSetOf(1, 3, 5, 8, 34, 38, 39, 40, 41)
+    private val qmiSaSel = mutableSetOf(28, 41, 78)
+    private val qmiNsaSel = mutableSetOf(41, 78)
 
     private val logBuf = StringBuilder()
 
@@ -1210,6 +1218,8 @@ class MainActivity : AppCompatActivity() {
         }
         attach(listCard)
 
+        if (profile.vendor == "qualcomm") attach(buildQmiCard())
+
         val noteCard = card(radius = 22, bottomMargin = 4, padH = 16, padV = 14)
         noteCard.add(tv("评分怎么来的", 13f, palette.text, medium = true))
         noteCard.add(tv(
@@ -1228,6 +1238,151 @@ class MainActivity : AppCompatActivity() {
     // =======================================================================
     // 页 2：小区与诊断
     // =======================================================================
+
+    // =======================================================================
+    // QMI 锁频段卡片（骁龙：AT 不可用，走 QMI over QRTR）
+    // =======================================================================
+
+    private fun qmiChipRow(label: String, bands: List<Int>, sel: MutableSet<Int>, prefix: String): LinearLayout {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(tv(label, 12f, palette.text2, medium = true).apply { setPadding(0, dp(10), 0, dp(6)) })
+        var row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        col.addView(row)
+        var inRow = 0
+        for (b in bands) {
+            if (inRow == 5) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                col.addView(row)
+                inRow = 0
+            }
+            val on = b in sel
+            val chip = TextView(this).apply {
+                text = "$prefix$b"
+                textSize = 12f
+                setTextColor(if (on) Color.WHITE else palette.text2)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                background = if (on) gd(intArrayOf(palette.accent, palette.accent2), 100, orientation = GradientDrawable.Orientation.LEFT_RIGHT)
+                else gd(intArrayOf(palette.chipBg, palette.chipBg), 100, 1, palette.chipStroke)
+                isClickable = true
+                setOnClickListener {
+                    if (b in sel) sel.remove(b) else sel.add(b)
+                    render()
+                }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8); bottomMargin = dp(8)
+            })
+            inRow++
+        }
+        return col
+    }
+
+    private fun qmiButton(text: String, primary: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(if (primary) Color.WHITE else palette.accent)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = if (primary) gd(intArrayOf(palette.accent, palette.accent2), 100, orientation = GradientDrawable.Orientation.LEFT_RIGHT)
+            else gd(intArrayOf(palette.chipBg, palette.chipBg), 100, 1, palette.chipStroke)
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+    private fun buildQmiCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("QMI 锁频段（骁龙）", "经 QMI 直写基带频段掩码 · 需 root · 锁错会掉网，可一键恢复"))
+        c.add(tv(qmiStatus, 11.5f, palette.text2).apply {
+            setPadding(0, dp(10), 0, 0)
+            setLineSpacing(dp(4).toFloat(), 1f)
+        })
+        val hw = qmiState
+        val lteBands = (hw?.hwLte?.takeIf { it.isNotEmpty() }?.sorted()
+            ?: listOf(1, 3, 5, 8, 34, 38, 39, 40, 41))
+        val nrBands = (hw?.hwNr?.takeIf { it.isNotEmpty() }?.sorted()
+            ?: listOf(1, 28, 41, 77, 78, 79))
+        c.add(qmiChipRow("LTE 频段（NSA 锚点，别全关）", lteBands, qmiLteSel, "B"))
+        c.add(qmiChipRow("NR-SA 频段", nrBands, qmiSaSel, "n"))
+        c.add(qmiChipRow("NR-NSA 频段", nrBands, qmiNsaSel, "n"))
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        btnRow.addView(qmiButton("读取当前", false) { qmiRead() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+        btnRow.addView(qmiButton("应用锁频", true) { qmiApply() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+        btnRow.addView(qmiButton("恢复默认", false) { qmiRestore() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        c.add(btnRow)
+        return c
+    }
+
+    private fun qmiRead() = runGuarded {
+        setBusy(true, "QMI 读取中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            val state = withContext(Dispatchers.IO) { backend.readState(0) }
+            if (state == null) {
+                qmiStatus = "读取失败：${backend.lastError}"
+                appendLog("× QMI 读取失败：${backend.lastError}")
+            } else {
+                qmiState = state
+                qmiStatus = state.describe()
+                appendLog("✓ QMI 读取完成")
+            }
+            setBusy(false)
+            render()
+        }
+    }
+
+    private fun qmiApply() = runGuarded {
+        if (qmiLteSel.isEmpty() || qmiSaSel.isEmpty() || qmiNsaSel.isEmpty()) {
+            qmiStatus = "已拦截：LTE / NR-SA / NR-NSA 任一组为空都会写空掩码掉网，每组至少勾一个"
+            render()
+            return@runGuarded
+        }
+        setBusy(true, "QMI 锁频下发中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            val result = withContext(Dispatchers.IO) {
+                val snapshot = backend.readState(0)
+                if (snapshot != null) qmiState = snapshot
+                val op = backend.apply(0, qmiLteSel.toSet(), qmiSaSel.toSet(), qmiNsaSel.toSet())
+                if (!op.ok && snapshot != null && snapshot.lte.isNotEmpty()) {
+                    // 写入失败自动回滚到快照，避免半写状态
+                    backend.apply(0, snapshot.lte, snapshot.nrSa, snapshot.nrNsa)
+                }
+                op
+            }
+            qmiStatus = result.detail
+            appendLog((if (result.ok) "✓ " else "× ") + result.detail)
+            setBusy(false)
+            render()
+            if (result.ok) qmiRead()
+        }
+    }
+
+    private fun qmiRestore() = runGuarded {
+        setBusy(true, "QMI 恢复默认中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            val result = withContext(Dispatchers.IO) {
+                val state = qmiState ?: backend.readState(0)
+                if (state == null) io.bandpilot.app.core.OpResult(false, "读取失败：${backend.lastError}")
+                else backend.restore(0, state)
+            }
+            qmiStatus = result.detail
+            appendLog((if (result.ok) "✓ " else "× ") + "QMI 恢复默认：" + result.detail)
+            setBusy(false)
+            render()
+            if (result.ok) qmiRead()
+        }
+    }
 
     private fun renderCellsPage() {
         val cellCard = card(bottomMargin = 12, padV = 10)
