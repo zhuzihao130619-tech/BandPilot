@@ -204,7 +204,7 @@ object AtPortDiscovery {
 }
 
 /** AT 探针的波特率顺序：首项 115200 为默认；其余仅在首轮无结果时用于高概率串口。 */
-private val BAUD_CANDIDATES = intArrayOf(115200, 921600, 460800, 230400, 57600, 9600)
+private val BAUD_CANDIDATES = intArrayOf(115200, 921600, 460800)
 
 /** root 专用的 MediaTek ATCI 套接字：由 AtciBridge 通过 app_process 在 root 进程里连接。 */
 private const val RILD_ATCI = "@rild-atci"
@@ -233,6 +233,8 @@ class AtBackend(private val dev: DeviceProfile) : BandBackend {
     private var profile: AtProfile? = null
     private var lastProbe = "未探测"
     private var baud = 115200
+    /** 手动刷新诊断时置位：绕过负缓存强制重探一次。 */
+    var forceProbe = false
     private var qLte = false
     private var qNr = false
     private var qNsa = false
@@ -288,79 +290,96 @@ class AtBackend(private val dev: DeviceProfile) : BandBackend {
             lastProbe = "Apple A 系列（iOS）无 Android AT 通道"
             return ProbeResult(false, lastProbe)
         }
+        // 厂商门控：骁龙手机基带不向 AP 暴露 AT 串口，串行探测注定全失败纯白等，直接跳过走制式控制。
+        if (dev.vendor == "qualcomm") {
+            lastProbe = "骁龙基带不向应用层暴露 AT 串口，已跳过 AT 探测（避免几十秒白等）；可用网络制式控制锁 NR/LTE，频段级强锁需高通 QMI 工具"
+            return ProbeResult(false, lastProbe)
+        }
+        val cacheKey = "at_negative:" + dev.fingerprint + ":" + RootShell.privilegeLabel()
+        val forced = forceProbe
+        forceProbe = false
+        if (!forced) {
+            dev.cachedProbe(cacheKey)?.let {
+                lastProbe = it + "\n（负缓存：同系统指纹下上次探测无 AT 通道，点「刷新诊断」可强制重探）"
+                return ProbeResult(false, lastProbe)
+            }
+        }
         val fixed = dev.atCandidates()
         val dynamic = AtPortDiscovery.discover().filterNot { it in fixed }
         val atci = if (canUseAtci()) listOf(RILD_ATCI) else emptyList()
         val all = (fixed + dynamic + atci).take(49)
-        val existing = all.filter { it == RILD_ATCI || RootShell.exists(it) }
+        val existingSet = RootShell.existsBatch(all.filter { it != RILD_ATCI })
+        val existing = all.filter { it == RILD_ATCI || it in existingSet }
         if (existing.isEmpty()) {
             lastProbe = "未找到可用 AT 串口节点（按 ${dev.vendorLabel()} 排序 + 动态枚举共 ${all.size} 个路径，均不存在）"
+            dev.saveProbe(cacheKey, lastProbe)
             return ProbeResult(false, lastProbe)
         }
         val notes = ArrayList<String>()
         var sawEcho = false
 
-        // 第一轮：115200 是绝大多数蜂窝模组 AT 口的默认波特率，先快速扫一遍。
-        for (cand in existing) {
+        // rild-atci（MTK root 桥）单独串行试，其余节点并行回显探测。
+        if (RILD_ATCI in existing) {
             baud = 115200
-            if (cand == RILD_ATCI) {
-                // MediaTek rild-atci 套接字：通过 root 进程内的 app_process 桥接，不走 tty。
-                node = cand
-                val echo = send("AT", 1200)
-                if (!echo.contains("OK")) {
-                    notes += "rild-atci：root 桥无 AT 回显（套接字权限、槽位属性或 root 桥启动失败）"
-                    continue
-                }
+            node = RILD_ATCI
+            val echo = send("AT", 1200)
+            if (echo.contains("OK")) {
                 sawEcho = true
                 val detected = detectProfile()
                 if (detected != null) {
                     profile = detected
-                    lastProbe = successText(cand, detected)
+                    dev.saveProbe(cacheKey, null)
+                    lastProbe = successText(RILD_ATCI, detected)
                     return ProbeResult(true, lastProbe)
                 }
                 notes += "rild-atci：AT 有回显，但未识别到已知锁频命令族"
-                continue
+            } else {
+                notes += "rild-atci：root 桥无 AT 回显（套接字权限、槽位属性或 root 桥启动失败）"
             }
-            // 先确认节点可被特权 shell 打开；打不开单独归因，不与“有回显但无命令族”混淆
-            val open = RootShell.run("sh -c 'exec 3<>$cand 2>/dev/null && echo NODE_OPEN'", 3_000)
-            if (!(open.out + open.err).contains("NODE_OPEN")) {
-                notes += "$cand：存在但打不开（权限不足或被基带/其他进程独占）"
-                continue
+        }
+
+        // 第一轮：8 路并行、总预算 3s、回显等待 350ms；只对有回显的节点串行识别命令族。
+        val round1 = parallelEcho(existing.filter { it != RILD_ATCI }.map { it to 115200 })
+        for ((target, status) in round1) {
+            val cand = target.first
+            when (status) {
+                EchoStatus.CLOSED -> notes += "$cand：存在但打不开（权限不足或被基带/其他进程独占）"
+                EchoStatus.NO_ECHO -> notes += "$cand：节点可打开但 115200 无 AT 回显"
+                EchoStatus.ECHO -> {
+                    sawEcho = true
+                    baud = 115200
+                    node = cand
+                    val detected = detectProfile()
+                    if (detected != null) {
+                        profile = detected
+                        dev.saveProbe(cacheKey, null)
+                        lastProbe = successText(cand, detected)
+                        return ProbeResult(true, lastProbe)
+                    }
+                    notes += "$cand：AT 有回显，但未识别到已知锁频命令族（Quectel / 华为 / 展锐 / MediaTek）"
+                }
             }
-            node = cand
-            val echo = send("AT", 900)
-            if (!echo.contains("OK")) {
-                notes += "$cand：节点可打开但 115200 无 AT 回显"
-                continue
-            }
+        }
+
+        // 第二轮：高概率串口 × 2 个备用波特率，同样并行 + 总预算。
+        val retryNodes = existing.filter { it != RILD_ATCI && AtPortDiscovery.isLikelyAtNode(it) }.take(10)
+        val round2 = parallelEcho(retryNodes.flatMap { n -> BAUD_CANDIDATES.drop(1).map { n to it } })
+        val triedEcho = HashSet<String>()
+        for ((key, status) in round2) {
+            if (status != EchoStatus.ECHO) continue
+            val (cand, rate) = key
+            if (!triedEcho.add(cand)) continue
             sawEcho = true
+            baud = rate
+            node = cand
             val detected = detectProfile()
             if (detected != null) {
                 profile = detected
+                dev.saveProbe(cacheKey, null)
                 lastProbe = successText(cand, detected)
                 return ProbeResult(true, lastProbe)
             }
-            notes += "$cand：AT 有回显，但未识别到已知锁频命令族（Quectel / 华为 / 展锐 / MediaTek）"
-        }
-
-        // 第二轮：对高概率串口尝试其它常用波特率；只在首轮没有找到任何已知命令族时执行。
-        val retryNodes = existing.filter { it != RILD_ATCI && AtPortDiscovery.isLikelyAtNode(it) }.take(10)
-        for (cand in retryNodes) {
-            for (rate in BAUD_CANDIDATES.drop(1)) {
-                baud = rate
-                node = cand
-                val echo = send("AT", 450)
-                if (!echo.contains("OK")) continue
-                sawEcho = true
-                val detected = detectProfile()
-                if (detected != null) {
-                    profile = detected
-                    lastProbe = successText(cand, detected)
-                    return ProbeResult(true, lastProbe)
-                }
-                notes += "$cand@${rate}：AT 有回显，但未识别到已知锁频命令族"
-                break
-            }
+            notes += "$cand@${rate}：AT 有回显，但未识别到已知锁频命令族"
         }
 
         reset()
@@ -373,14 +392,48 @@ class AtBackend(private val dev: DeviceProfile) : BandBackend {
         val hint = if (sawEcho) {
             "原因：可能为未知模组命令族，或该串口不是锁频通道"
         } else {
-            "原因：节点被基带/其他进程独占、SELinux 拒绝，或该模组不使用 115200/921600/460800/230400/57600/9600"
+            "原因：节点被基带/其他进程独占、SELinux 拒绝，或该模组不使用 115200/921600/460800"
         }
         lastProbe = buildString {
             append(head).append('\n').append(hint)
             for (n in notes.take(4)) append('\n').append("· ").append(n)
             if (notes.size > 4) append("\n· … 另有 ${notes.size - 4} 个节点")
         }
+        dev.saveProbe(cacheKey, lastProbe)
         return ProbeResult(false, lastProbe)
+    }
+
+    private enum class EchoStatus { CLOSED, NO_ECHO, ECHO }
+
+    /**
+     * 并行 AT 回显探测：8 路并发、总预算 3s，超时未返回的按无回显计。
+     * 返回顺序与输入一致，方便按候选优先级识别命令族。
+     */
+    private fun parallelEcho(targets: List<Pair<String, Int>>): List<Pair<Pair<String, Int>, EchoStatus>> {
+        if (targets.isEmpty()) return emptyList()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val futures = targets.map { (cand, rate) ->
+                pool.submit(java.util.concurrent.Callable {
+                    val out = sendNode(cand, rate, "AT", 350)
+                    when {
+                        out.contains("NODE_CLOSED") -> EchoStatus.CLOSED
+                        out.contains("OK") -> EchoStatus.ECHO
+                        else -> EchoStatus.NO_ECHO
+                    }
+                })
+            }
+            val deadline = System.currentTimeMillis() + 3_000
+            return targets.zip(futures).map { (target, f) ->
+                val remain = deadline - System.currentTimeMillis()
+                val status = if (remain <= 0) EchoStatus.NO_ECHO else
+                    runCatching { f.get(remain, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        .getOrDefault(EchoStatus.NO_ECHO)
+                target to status
+            }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     private fun detectProfile(): AtProfile? {
@@ -389,9 +442,20 @@ class AtBackend(private val dev: DeviceProfile) : BandBackend {
         qNsa = false
         mtkLte = false
         mtkNr = false
-        // MediaTek 设备优先查 EPBSE/EPBSEH；rild-atci 套接字只可能是 MTK，直接尝试它。
+        // 按厂商裁剪命令族：已知厂商只查自家命令族，不再 9 条查询全串行。
         if (node == RILD_ATCI) return detectMediatek()
-        if (dev.vendor == "mediatek") detectMediatek()?.let { return it }
+        when (dev.vendor) {
+            "mediatek" -> return detectMediatek()
+            "unisoc" -> {
+                val spl = send("AT+SPLBAND=3", 800)
+                val spl2 = if (spl.contains("SPLBAND", true)) spl else send("AT+SPLBAND=0", 800)
+                return if (spl2.contains("SPLBAND", true) && !spl2.contains("ERROR")) AtProfile.UNISOC else null
+            }
+            "kirin" -> {
+                val sys = send("AT^SYSCFGEX?", 800)
+                return if (sys.contains("SYSCFGEX", true) && !sys.contains("ERROR")) AtProfile.HUAWEI else null
+            }
+        }
         val qLteResp = send("AT+QNWPREFCFG=\"lte_band\"?", 800)
         qLte = qLteResp.contains("QNWPREFCFG") && qLteResp.contains("lte_band")
         val qNrResp = send("AT+QNWPREFCFG=\"nr5g_band\"?", 800)
@@ -454,12 +518,16 @@ class AtBackend(private val dev: DeviceProfile) : BandBackend {
     private fun send(cmd: String, waitMs: Int): String {
         val n = node ?: return ""
         if (n == RILD_ATCI) return sendAtci(cmd, waitMs)
-        // 只使用双引号，避免与外层单引号冲突
+        return sendNode(n, baud, cmd, waitMs)
+    }
+
+    /** 对指定节点/波特率发 AT（无共享状态，可并行调用）；打不开返回 NODE_CLOSED 标记。 */
+    private fun sendNode(n: String, rate: Int, cmd: String, waitMs: Int): String {
         val script = buildString {
-            append("exec 3<>").append(n).append("; ")
-            append("stty -F ").append(n).append(" ").append(baud).append(" raw -echo 2>/dev/null; ")
+            append("exec 3<>").append(n).append(" 2>/dev/null || { echo NODE_CLOSED; exit 0; }; ")
+            append("stty -F ").append(n).append(" ").append(rate).append(" raw -echo 2>/dev/null; ")
             append("printf \"").append(cmd.replace("\"", "\\\"")).append("\\r\" >&3; ")
-            append("timeout ").append(String.format("%.1f", waitMs / 1000.0)).append(" ")
+            append("timeout ").append(String.format("%.2f", waitMs / 1000.0)).append(" ")
             append("dd bs=1 count=1024 <&3 2>/dev/null | tr -d \"\\r\"")
         }
         val r = RootShell.run("sh -c '$script'", waitMs + 4_000L)
@@ -1002,6 +1070,7 @@ class BackendRegistry(private val dev: DeviceProfile) {
         cachedProbes = null
         cachedPrivilege = null
         atBackend.reset()
+        atBackend.forceProbe = true
     }
 
     fun primary(): BandBackend? =

@@ -230,6 +230,18 @@ object RootShell {
 
     fun firstExisting(vararg paths: String): String? = paths.firstOrNull { exists(it) }
 
+    /** 批量存在性检查：一次 su 跑完所有路径，避免 49 次串行 su。 */
+    fun existsBatch(paths: List<String>): Set<String> {
+        if (paths.isEmpty()) return emptySet()
+        if (canElevated()) {
+            val cmd = paths.joinToString("; ") { "test -e $it && echo $it" }
+            val r = run(cmd, 5_000)
+            val found = r.out.lineSequence().map { it.trim() }.filter { it in paths }.toSet()
+            if (found.isNotEmpty() || r.ok) return found
+        }
+        return paths.filter { runCatching { File(it).exists() }.getOrDefault(false) }.toSet()
+    }
+
     fun which(bin: String): String? {
         if (!canElevated()) return null
         val r = run("command -v $bin", 4_000)
@@ -373,6 +385,20 @@ class DeviceProfile(private val ctx: Context) {
             "/dev/radio/pttycmd1", "/dev/radio/atci1", "/dev/radio/pttyeng", "/dev/ttyS1",
         )
         return (vendorFirst + common).distinct()
+    }
+
+    /** 探测负缓存键：系统指纹变化（刷机/升级）自动失效。 */
+    val fingerprint: String get() = android.os.Build.FINGERPRINT.orEmpty().ifBlank { "$device-$buildId" }
+
+    fun cachedProbe(key: String): String? =
+        runCatching { ctx.getSharedPreferences("probe_cache", Context.MODE_PRIVATE).getString(key, null) }.getOrNull()
+
+    fun saveProbe(key: String, value: String?) {
+        runCatching {
+            val e = ctx.getSharedPreferences("probe_cache", Context.MODE_PRIVATE).edit()
+            if (value == null) e.remove(key) else e.putString(key, value)
+            e.apply()
+        }
     }
 
     fun summary(): String = buildString {

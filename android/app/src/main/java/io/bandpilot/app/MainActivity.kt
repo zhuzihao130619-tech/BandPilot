@@ -1730,6 +1730,12 @@ class MainActivity : AppCompatActivity() {
                     val root = RootShell.isRoot()
                     val shizuku = RootShell.isShizuku()
                     val cellList = monitor.snapshot(tables)
+                    // 先出小区信息再跑通道探测：探测在后台继续，不挡首屏。
+                    withContext(Dispatchers.Main) {
+                        cells = cellList
+                        loadedOnce = true
+                        render()
+                    }
                     // 自动刷新复用缓存；只有手动「刷新诊断」/顶部刷新按钮才强制重新枚举串口与命令族。
                     if (forceProbe) registry.invalidate()
                     val ps = runCatching { registry.probes }

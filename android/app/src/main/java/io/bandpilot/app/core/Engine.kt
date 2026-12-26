@@ -603,26 +603,33 @@ class Engine(private val ctx: Context) {
             else backend.apply(setOf(band), emptySet())
             if (!op.ok) onEvent("× 写入失败：${op.detail.replace("\n", " ").take(180)}")
 
-            onEvent("等待驻留 ${settleMs / 1000}s…")
-            delay(settleMs)
-
-            // 连续 3 次采样确认真的驻留在目标频段
+            // 自适应驻留：每秒采样，连续 2 次驻留目标频段就提前结束等待；
+            // 写入失败直接跳过等待，未驻留不测速（省流量和时间）。
             var hit = false
             var rsrp: Int? = null
             var sinr: Int? = null
-            repeat(3) {
-                val cells = cellMonitor.snapshot(t)
-                val m = cells.firstOrNull { it.rat == rat && it.band == band }
-                if (m != null) {
-                    hit = true
-                    rsrp = m.rsrp ?: rsrp
-                    sinr = m.sinr ?: sinr
+            if (op.ok) {
+                onEvent("等待驻留（最长 ${settleMs / 1000}s，驻留确认后提前结束）…")
+                var streak = 0
+                var waited = 0L
+                while (waited < settleMs && streak < 2) {
+                    delay(1_000)
+                    waited += 1_000
+                    val cells = cellMonitor.snapshot(t)
+                    val m = cells.firstOrNull { it.rat == rat && it.band == band }
+                    if (m != null) {
+                        streak++
+                        hit = true
+                        rsrp = m.rsrp ?: rsrp
+                        sinr = m.sinr ?: sinr
+                    } else {
+                        streak = 0
+                    }
                 }
-                delay(1_000)
             }
 
             var sp: SpeedResult? = null
-            if (measure && op.ok) {
+            if (measure && op.ok && hit) {
                 onEvent("测速中…")
                 sp = st.run { onEvent("  $it") }
             }
