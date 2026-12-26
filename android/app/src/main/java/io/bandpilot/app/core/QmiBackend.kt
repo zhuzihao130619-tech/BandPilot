@@ -38,6 +38,32 @@ object QmiProtocol {
         return v.all { it.toInt() == 0 }
     }
 
+    /** 结果 TLV 0x02 的 error code（result u16 + error u16 小端）；无则 -1。 */
+    fun errorCode(tlvs: Map<Int, ByteArray>): Int {
+        val v = tlvs[0x02] ?: return -1
+        if (v.size < 4) return -1
+        return (v[2].toInt() and 0xff) or ((v[3].toInt() and 0xff) shl 8)
+    }
+
+    /** QMI protocol error 常用码名（libqmi 公开枚举），未知只报数值。 */
+    fun errorName(code: Int): String {
+        val name = when (code) {
+            0 -> "NONE"; 1 -> "MALFORMED_MESSAGE"; 2 -> "NO_MEMORY"; 3 -> "INTERNAL"
+            4 -> "ABORTED"; 5 -> "CLIENT_IDS_EXHAUSTED"; 7 -> "INVALID_CLIENT_ID"
+            9 -> "INVALID_HANDLE"; 10 -> "INVALID_PROFILE"; 13 -> "NO_NETWORK_FOUND"
+            14 -> "CALL_FAILED"; 15 -> "OUT_OF_CALL"; 16 -> "NOT_PROVISIONED"
+            17 -> "MISSING_ARGUMENT"; 19 -> "DEVICE_IN_USE"; 20 -> "NETWORK_UNSUPPORTED"
+            21 -> "DEVICE_UNSUPPORTED"; 22 -> "NO_EFFECT"; 24 -> "INVALID_PDP_TYPE"
+            26 -> "INVALID_PROFILE_TYPE"; 30 -> "AUTHENTICATION_FAILED"
+            33 -> "UIM_UNINITIALIZED"; 35 -> "INCORRECT_APN"; 41 -> "INVALID_ARGUMENT"
+            43 -> "NO_ENTRY"; 44 -> "DEVICE_STORAGE_FULL"; 45 -> "DEVICE_NOT_READY"
+            46 -> "NETWORK_NOT_READY"; 48 -> "WMS_MESSAGE_NOT_SENT"; 50 -> "WMS_ENCODING"
+            52 -> "INVALID_TRANSITION"
+            else -> null
+        }
+        return if (name != null) "QMI_ERR_$name($code)" else "QMI_ERR_$code"
+    }
+
     fun hexToBytes(hex: String): ByteArray? {
         val s = hex.trim()
         if (s.length % 2 != 0) return null
@@ -157,6 +183,34 @@ class QmiBackend(private val ctx: Context) {
         return line.removePrefix("OK ").trim()
     }
 
+    /**
+     * 同一 QMI 客户端上顺序跑多步（WDS bind-mux / set-ip-family 状态
+     * 是 per-client 的，初始化与读取必须同客户端）。steps 为
+     * (msgidHex, tlvHex) 列表，返回每步响应 TLV hex（失败为 null）。
+     */
+    fun requestSeq(service: Int, sim: Int, steps: List<Pair<String, String>>): List<String?> {
+        if (!RootShell.isRoot()) {
+            lastError = "QMI 通道需要 root 授权"
+            return steps.map { null }
+        }
+        val helper = ensureHelper()
+        if (helper == null) {
+            lastError = "原生 QMI 工具缺失（assets/qmi_helper 未打包）"
+            return steps.map { null }
+        }
+        val spec = steps.joinToString(",") { "${it.first}:${it.second}" }
+        val r = RootShell.run("chmod 755 '$helper'; '$helper' seq $service $sim '$spec'", 30_000)
+        val out = MutableList<String?>(steps.size) { null }
+        for (line in r.out.lineSequence()) {
+            val m = Regex("""^STEP (\d+) (OK|ERR) ?(.*)$""").find(line.trim()) ?: continue
+            val idx = m.groupValues[1].toIntOrNull() ?: continue
+            if (idx !in out.indices) continue
+            if (m.groupValues[2] == "OK") out[idx] = m.groupValues[3].trim()
+            else lastError = m.groupValues[3].trim()
+        }
+        return out
+    }
+
     /** 读当前偏好（NAS 0x0034）+ 硬件支持（DMS 0x0045）。 */
     fun readState(sim: Int = 0): QmiState? {
         val resp = request(3, sim, "0034", "-") ?: return null
@@ -238,30 +292,103 @@ class QmiBackend(private val ctx: Context) {
         if (off + 2 > b.size) -1 else (b[off].toInt() and 0xff) or ((b[off + 1].toInt() and 0xff) shl 8)
 
     /**
-     * QCI 等级显示：WDS(服务1) Get Current Settings 0x002D，请求全部设置，
-     * 解析 LTE QoS Parameters TLV 0x2E（QCI u8 + GBR/MBR 下行/上行 u32，单位 bit/s）。
-     * 只读；QCI 由运营商核心网分配，终端不可改。读不到返回说明文本，不编造。
+     * QCI 等级显示（只读；QCI 由运营商核心网分配，终端不可改）。
+     *
+     * fast-qmi3 修复真机「基带拒绝 WDS 读取」：旧版请求掩码写
+     * 0xFFFFFFFF（含未定义位，易被基带以 INVALID_ARGUMENT 拒绝），
+     * 且未做 WDS 客户端初始化。现按序多路尝试，任一路读到 LTE QoS
+     * TLV 0x2E 即返回；全失败时透传每路的 QMI 错误码。
+     * 协议事实（libqmi 公开文档）：WDS Get Current Settings 0x002D
+     * 请求 TLV 0x10 为 requested-settings 位图，GRANTED_QOS = 1<<5；
+     * Set Client IP Family 0x004D TLV 0x01（4/6）；Bind Mux Data
+     * Port 0x00A2 TLV 0x10 端点（type u32 + iface u32，embedded=4 /
+     * bam-dmux=5 / undefined=255）、TLV 0x11 mux id u8；Get Default
+     * Settings 0x002C / Get Profile Settings 0x002B 的 TLV 0x01 为
+     * profile type（0=3GPP）[/ index]。
      */
     fun readQci(): String {
-        val req = QmiProtocol.tlv(0x10, byteArrayOf(-1, -1, -1, -1))
-        val resp = request(1, -1, "002D", QmiProtocol.bytesToHex(req))
-            ?: return "QCI 读不到：WDS 无响应（$lastError）。QCI 由运营商分配，终端不可改。"
-        val tlvs = QmiProtocol.parseTlvs(resp)
-        if (!QmiProtocol.resultOk(tlvs)) return "QCI 读不到：基带拒绝 WDS 读取。QCI 由运营商分配，终端不可改。"
-        val lte = tlvs[0x2E]
-        if (lte != null && lte.size >= 17) {
-            val qci = lte[0].toInt() and 0xff
-            fun mbps(v: Long) = if (v <= 0) "未设置" else "%.1f Mbps".format(v / 1_000_000.0)
-            return "QCI $qci（LTE 承载，运营商分配，不可改）\n" +
-                "GBR 下行 ${mbps(u32le(lte, 1))} · MBR 下行 ${mbps(u32le(lte, 5))}\n" +
-                "GBR 上行 ${mbps(u32le(lte, 9))} · MBR 上行 ${mbps(u32le(lte, 13))}"
+        val grantedQos = QmiProtocol.bytesToHex(
+            QmiProtocol.tlv(0x10, byteArrayOf(0x20, 0, 0, 0)))
+        val ipFam4 = QmiProtocol.bytesToHex(QmiProtocol.tlv(0x01, byteArrayOf(4)))
+        val ipFam6 = QmiProtocol.bytesToHex(QmiProtocol.tlv(0x01, byteArrayOf(6)))
+        fun bindMux(epType: Int): String {
+            val ep = ByteArray(8); ep[0] = epType.toByte()
+            return QmiProtocol.bytesToHex(
+                QmiProtocol.tlv(0x10, ep) + QmiProtocol.tlv(0x11, byteArrayOf(1)))
         }
-        val umts = tlvs[0x17]
-        if (umts != null && umts.size >= 17) {
-            return "当前为 UMTS 承载 QoS（无 LTE QCI）：流量等级 ${umts[0].toInt() and 0xff}，" +
-                "最大下行 ${u32le(umts, 5)} bit/s。QCI 由运营商分配，不可改。"
+        // 每路：名称 to 同客户端步骤序列，最后一步为读取步。
+        val attempts: List<Pair<String, List<Pair<String, String>>>> = listOf(
+            "直读" to listOf("002D" to grantedQos),
+            "IP族v4" to listOf("004D" to ipFam4, "002D" to grantedQos),
+            "IP族v6" to listOf("004D" to ipFam6, "002D" to grantedQos),
+            "bind-mux embedded" to listOf(
+                "00A2" to bindMux(4), "004D" to ipFam4, "002D" to grantedQos),
+            "bind-mux bam-dmux" to listOf(
+                "00A2" to bindMux(5), "004D" to ipFam4, "002D" to grantedQos),
+            "bind-mux undefined" to listOf(
+                "00A2" to bindMux(255), "004D" to ipFam4, "002D" to grantedQos),
+        )
+        val failures = mutableListOf<String>()
+        for ((name, steps) in attempts) {
+            val resps = requestSeq(1, -1, steps)
+            val resp = resps.lastOrNull()
+            if (resp == null) {
+                failures += "$name:无响应($lastError)"
+                continue
+            }
+            val tlvs = QmiProtocol.parseTlvs(resp)
+            if (!QmiProtocol.resultOk(tlvs)) {
+                failures += "$name:${QmiProtocol.errorName(QmiProtocol.errorCode(tlvs))}"
+                continue
+            }
+            formatLteQos(tlvs, "LTE 承载")?.let { return it }
+            val umts = tlvs[0x17]
+            if (umts != null && umts.size >= 17) {
+                return "当前为 UMTS 承载 QoS（无 LTE QCI）：流量等级 ${umts[0].toInt() and 0xff}，" +
+                    "最大下行 ${u32le(umts, 5)} bit/s。QCI 由运营商分配，不可改。"
+            }
+            failures += "$name:成功但无LTE QoS参数(可能5G SA承载)"
         }
-        return "QCI 读不到：响应里没有 LTE QoS 参数（可能在 5G SA 承载或基带不暴露）。QCI/5QI 由运营商分配，终端不可改。"
+        // 备选：默认/配置 profile 的 LTE QoS（请求值，非网络授予值，明确标注）。
+        val profileAttempts = listOf(
+            "默认profile" to ("002C" to QmiProtocol.bytesToHex(
+                QmiProtocol.tlv(0x01, byteArrayOf(0)))),
+            "profile1" to ("002B" to QmiProtocol.bytesToHex(
+                QmiProtocol.tlv(0x01, byteArrayOf(0, 1)))),
+            "profile0" to ("002B" to QmiProtocol.bytesToHex(
+                QmiProtocol.tlv(0x01, byteArrayOf(0, 0)))),
+        )
+        for ((name, step) in profileAttempts) {
+            val resp = request(1, -1, step.first, step.second)
+            if (resp == null) {
+                failures += "$name:无响应($lastError)"
+                continue
+            }
+            val tlvs = QmiProtocol.parseTlvs(resp)
+            if (!QmiProtocol.resultOk(tlvs)) {
+                failures += "$name:${QmiProtocol.errorName(QmiProtocol.errorCode(tlvs))}"
+                continue
+            }
+            formatLteQos(tlvs, "profile 配置值，非网络授予")?.let {
+                return "$it\n（当前承载 QCI 读不到，以上为终端 profile 里配置的请求值）"
+            }
+            failures += "$name:成功但无LTE QoS参数"
+        }
+        return "QCI 读不到：此固件未向终端暴露承载 QoS。\n" +
+            "各路结果：" + failures.joinToString("；") + "\n" +
+            "替代查看：运营商 App/套餐页的等级说明，或工程模式里的承载信息。" +
+            "QCI/5QI 由运营商分配，终端不可改。"
+    }
+
+    /** 解析 LTE QoS Parameters TLV 0x2E（QCI u8 + GBR/MBR 下/上行 u32 bit/s）。 */
+    private fun formatLteQos(tlvs: Map<Int, ByteArray>, source: String): String? {
+        val lte = tlvs[0x2E] ?: return null
+        if (lte.size < 17) return null
+        val qci = lte[0].toInt() and 0xff
+        fun mbps(v: Long) = if (v <= 0) "未设置" else "%.1f Mbps".format(v / 1_000_000.0)
+        return "QCI $qci（$source，运营商分配，不可改）\n" +
+            "GBR 下行 ${mbps(u32le(lte, 1))} · MBR 下行 ${mbps(u32le(lte, 5))}\n" +
+            "GBR 上行 ${mbps(u32le(lte, 9))} · MBR 上行 ${mbps(u32le(lte, 13))}"
     }
 
     /** NAS Get Signal Info 0x004F：LTE TLV 0x14 / NR TLV 0x17。 */

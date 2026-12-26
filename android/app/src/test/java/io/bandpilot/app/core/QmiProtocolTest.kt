@@ -38,4 +38,21 @@ class QmiProtocolTest {
         val bad = QmiProtocol.parseTlvs("020401000500")
         assertTrue(!QmiProtocol.resultOk(bad))
     }
+
+    @Test
+    fun errorCodeAndName() {
+        // result=1, error=41 (INVALID_ARGUMENT)
+        val tlvs = QmiProtocol.parseTlvs("020401002900")
+        assertEquals(41, QmiProtocol.errorCode(tlvs))
+        assertEquals("QMI_ERR_INVALID_ARGUMENT(41)", QmiProtocol.errorName(41))
+        assertEquals("QMI_ERR_999", QmiProtocol.errorName(999))
+        assertEquals(-1, QmiProtocol.errorCode(emptyMap()))
+    }
+
+    @Test
+    fun grantedQosRequestMask() {
+        // WDS Get Current Settings 请求 TLV 0x10，GRANTED_QOS = 1<<5
+        val req = QmiProtocol.tlv(0x10, byteArrayOf(0x20, 0, 0, 0))
+        assertEquals("10040020000000", QmiProtocol.bytesToHex(req))
+    }
 }

@@ -11,10 +11,15 @@
  *
  * Usage:
  *   qmi_helper <service> <sim|-1> <msgid_hex> <tlv_hex>
- *     service : QMI service id (3 = NAS, 2 = DMS)
+ *     service : QMI service id (3 = NAS, 2 = DMS, 1 = WDS)
  *     sim     : 0/1 to bind NAS subscription first, -1 = no bind
  *     msgid   : QMI message id, hex (e.g. 0034)
  *     tlv_hex : request TLV payload hex, "-" for empty
+ *   qmi_helper seq <service> <sim|-1> <msgid:tlvhex,msgid:tlvhex,...>
+ *     Runs several requests on the SAME socket/client (WDS bind-mux /
+ *     set-ip-family state is per-client, so init + read must share one
+ *     client). Output one "STEP <i> OK <hex>" / "STEP <i> ERR <reason>"
+ *     line per request, in order.
  * Output: "OK <response_tlv_hex>" or "ERR <reason>", exit 0/1.
  */
 #include <arpa/inet.h>
@@ -167,19 +172,13 @@ static int qmi_request(int fd, uint32_t node, uint32_t port, uint16_t msgid,
 }
 
 int main(int argc, char **argv) {
+    int seq = argc == 5 && strcmp(argv[1], "seq") == 0;
     if (argc != 5) {
         printf("ERR usage\n");
         return 1;
     }
-    uint32_t service = (uint32_t)strtoul(argv[1], NULL, 0);
-    int sim = atoi(argv[2]);
-    uint16_t msgid = (uint16_t)strtoul(argv[3], NULL, 16);
-    uint8_t tlv[1024];
-    int tlv_len = parse_hex(argv[4], tlv, sizeof(tlv));
-    if (tlv_len < 0) {
-        printf("ERR bad-tlv\n");
-        return 1;
-    }
+    uint32_t service = (uint32_t)strtoul(argv[seq ? 2 : 1], NULL, 0);
+    int sim = atoi(argv[seq ? 3 : 2]);
 
     int fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -203,14 +202,56 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    int rl = qmi_request(fd, node, port, msgid, tlv, tlv_len, resp, sizeof(resp));
-    close(fd);
-    if (rl < 0) {
-        printf("ERR timeout\n");
-        return 1;
+
+    if (!seq) {
+        uint16_t msgid = (uint16_t)strtoul(argv[3], NULL, 16);
+        uint8_t tlv[1024];
+        int tlv_len = parse_hex(argv[4], tlv, sizeof(tlv));
+        if (tlv_len < 0) {
+            printf("ERR bad-tlv\n");
+            close(fd);
+            return 1;
+        }
+        int rl = qmi_request(fd, node, port, msgid, tlv, tlv_len, resp, sizeof(resp));
+        close(fd);
+        if (rl < 0) {
+            printf("ERR timeout\n");
+            return 1;
+        }
+        printf("OK ");
+        for (int i = 0; i < rl; i++) printf("%02x", resp[i]);
+        printf("\n");
+        return 0;
     }
-    printf("OK ");
-    for (int i = 0; i < rl; i++) printf("%02x", resp[i]);
-    printf("\n");
+
+    /* seq mode: comma-separated msgid:tlvhex steps on this one client. */
+    char *spec = argv[4];
+    int step = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(spec, ",", &save); tok; tok = strtok_r(NULL, ",", &save), step++) {
+        char *colon = strchr(tok, ':');
+        if (!colon) {
+            printf("STEP %d ERR bad-spec\n", step);
+            continue;
+        }
+        *colon = '\0';
+        uint16_t msgid = (uint16_t)strtoul(tok, NULL, 16);
+        uint8_t tlv[1024];
+        int tlv_len = parse_hex(colon + 1, tlv, sizeof(tlv));
+        if (tlv_len < 0) {
+            printf("STEP %d ERR bad-tlv\n", step);
+            continue;
+        }
+        int rl = qmi_request(fd, node, port, msgid, tlv, tlv_len, resp, sizeof(resp));
+        if (rl < 0) {
+            printf("STEP %d ERR timeout\n", step);
+            continue;
+        }
+        printf("STEP %d OK ", step);
+        for (int i = 0; i < rl; i++) printf("%02x", resp[i]);
+        printf("\n");
+        fflush(stdout);
+    }
+    close(fd);
     return 0;
 }
