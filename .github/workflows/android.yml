@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [main, fast-probe, fast-qmi, fast-qmi2, fast-qmi3]
+    branches: [main, fast-probe, fast-qmi, fast-qmi2, fast-qmi3, fast-qmi4]
   workflow_dispatch:
 
 jobs:
