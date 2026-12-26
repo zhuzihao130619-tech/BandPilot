@@ -34,8 +34,8 @@ android {
         applicationId = "io.bandpilot.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.3.2-fast-qmi"
+        versionCode = 15
+        versionName = "1.3.2-fast-qmi2"
     }
 
     signingConfigs {

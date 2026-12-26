@@ -130,6 +130,18 @@ class MainActivity : AppCompatActivity() {
     private val qmiLteSel = mutableSetOf(1, 3, 5, 8, 34, 38, 39, 40, 41)
     private val qmiSaSel = mutableSetOf(28, 41, 78)
     private val qmiNsaSel = mutableSetOf(41, 78)
+    // fast-qmi2 新增状态
+    private var qciStatus = "未读取。点「读取 QCI」经 WDS 读当前承载 QoS（需 root）"
+    private var presetStatus = "未应用预设"
+    private var nrModeStatus = "未读取当前 NR 模式"
+    private var cellLockStatus = "未锁定小区"
+    private var cellLockSnapshot: QmiState? = null
+    private var liveSignalStatus = "实时刷新未开启"
+    private var liveOn = false
+    private var liveLoopRunning = false
+    private var watchdogOn = true
+    private var historyMinutes = 10
+    private val signalHistory by lazy { io.bandpilot.app.core.SignalHistory(this) }
 
     private val logBuf = StringBuilder()
 
@@ -1218,7 +1230,15 @@ class MainActivity : AppCompatActivity() {
         }
         attach(listCard)
 
-        if (profile.vendor == "qualcomm") attach(buildQmiCard())
+        if (profile.vendor == "qualcomm") {
+            attach(buildQmiCard())
+            attach(buildQciCard())
+            attach(buildPresetCard())
+            attach(buildNrModeCard())
+            attach(buildCellLockCard())
+            attach(buildLiveCard())
+            attach(buildHistoryCard())
+        }
 
         val noteCard = card(radius = 22, bottomMargin = 4, padH = 16, padV = 14)
         noteCard.add(tv("评分怎么来的", 13f, palette.text, medium = true))
@@ -1382,6 +1402,336 @@ class MainActivity : AppCompatActivity() {
             render()
             if (result.ok) qmiRead()
         }
+    }
+
+    // =======================================================================
+    // fast-qmi2 新增卡片：QCI / 预设 / SA-NSA / 小区锁 / 实时信号 / 历史 / 看门狗
+    // =======================================================================
+
+    private fun statusTv(text: String) = tv(text, 11.5f, palette.text2).apply {
+        setPadding(0, dp(10), 0, 0); setLineSpacing(dp(4).toFloat(), 1f)
+    }
+
+    private fun btnRowOf(vararg btns: TextView): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0)
+        }
+        btns.forEachIndexed { i, b ->
+            row.addView(b, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { if (i < btns.size - 1) marginEnd = dp(8) })
+        }
+        return row
+    }
+
+    private fun buildQciCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("QCI 等级（只读）", "运营商核心网分配 · 终端不可改 · 经 WDS 读取"))
+        c.add(statusTv(qciStatus))
+        c.add(btnRowOf(qmiButton("读取 QCI", true) { qciRead() }))
+        return c
+    }
+
+    private fun qciRead() = runGuarded {
+        setBusy(true, "QCI 读取中…")
+        lifecycleScope.launch {
+            qciStatus = withContext(Dispatchers.IO) { QmiBackend(this@MainActivity).readQci() }
+            appendLog("QCI：${qciStatus.lineSequence().firstOrNull() ?: ""}")
+            setBusy(false); render()
+        }
+    }
+
+    private fun buildPresetCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("一键预设", "应用前二次确认 · 锁错可用恢复默认或看门狗自动恢复"))
+        c.add(statusTv(presetStatus))
+        c.add(btnRowOf(
+            qmiButton("只 n78", true) { confirmPreset("只 n78", "NR-SA/NSA 只留 n78，LTE 锚点保留常用频段。附近没有 n78 会掉 5G 甚至掉网。") { presetOnlyN78() } },
+            qmiButton("只 LTE", false) { confirmPreset("只 LTE", "RAT 只留 LTE，关掉 5G。恢复点「恢复默认」。") { presetOnlyLte() } },
+            qmiButton("恢复默认", false) { confirmPreset("恢复默认", "频段掩码写回硬件全集，RAT/NR 模式恢复自动。") { presetRestore() } },
+        ))
+        c.add(btnRowOf(
+            qmiButton(if (watchdogOn) "看门狗：开（45秒无服务自动恢复）" else "看门狗：关", watchdogOn) {
+                watchdogOn = !watchdogOn
+                presetStatus = if (watchdogOn) "看门狗已开：下次锁频/预设后 45 秒无服务自动恢复快照" else "看门狗已关"
+                render()
+            },
+        ))
+        return c
+    }
+
+    private fun confirmPreset(title: String, msg: String, action: () -> Unit) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("应用预设「$title」？")
+            .setMessage(msg)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("应用") { _, _ -> action() }
+            .show()
+    }
+
+    /** 应用后看门狗：45 秒内一直无注册服务则恢复快照。 */
+    private fun armWatchdog(snapshot: QmiState?) {
+        if (!watchdogOn) return
+        lifecycleScope.launch {
+            var noServiceSecs = 0
+            repeat(9) {
+                kotlinx.coroutines.delay(5_000)
+                val hasService = withContext(Dispatchers.IO) {
+                    val snap = monitor.snapshot(tables)
+                    snap.any { it.registered } || monitor.networkType() in setOf("NR", "LTE", "WCDMA", "GSM")
+                }
+                if (hasService) return@launch
+                noServiceSecs += 5
+            }
+            appendLog("看门狗：45 秒无服务，自动恢复")
+            val backend = QmiBackend(this@MainActivity)
+            val result = withContext(Dispatchers.IO) {
+                backend.setRatMask(0x04 or 0x08 or 0x10 or 0x40)
+                backend.setNrMode(0)
+                when {
+                    snapshot != null && snapshot.lte.isNotEmpty() && snapshot.nrSa.isNotEmpty() && snapshot.nrNsa.isNotEmpty() ->
+                        backend.apply(0, snapshot.lte, snapshot.nrSa, snapshot.nrNsa)
+                    snapshot != null -> backend.restore(0, snapshot)
+                    else -> io.bandpilot.app.core.OpResult(false, "无快照，无法自动恢复，请手动恢复默认")
+                }
+            }
+            presetStatus = "看门狗已触发自动恢复：${result.detail}"
+            appendLog(presetStatus)
+            render()
+        }
+    }
+
+    private fun presetOnlyN78() = runGuarded {
+        setBusy(true, "预设下发中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            var snapshot: QmiState? = null
+            val result = withContext(Dispatchers.IO) {
+                snapshot = backend.readState(0)
+                backend.apply(0, qmiLteSel.toSet(), setOf(78), setOf(78))
+            }
+            presetStatus = if (result.ok) "只 n78 已下发（LTE 锚点 ${qmiLteSel.sorted()}）" else result.detail
+            appendLog(presetStatus); setBusy(false); render()
+            if (result.ok) armWatchdog(snapshot)
+        }
+    }
+
+    private fun presetOnlyLte() = runGuarded {
+        setBusy(true, "预设下发中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            var snapshot: QmiState? = null
+            val result = withContext(Dispatchers.IO) {
+                snapshot = backend.readState(0)
+                backend.setRatMask(0x10)
+            }
+            presetStatus = if (result.ok) "只 LTE 已下发（RAT 只留 LTE）" else result.detail
+            appendLog(presetStatus); setBusy(false); render()
+            if (result.ok) armWatchdog(snapshot)
+        }
+    }
+
+    private fun presetRestore() = runGuarded {
+        setBusy(true, "恢复默认中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            val result = withContext(Dispatchers.IO) {
+                backend.setRatMask(0x04 or 0x08 or 0x10 or 0x40)
+                backend.setNrMode(0)
+                val state = qmiState ?: backend.readState(0)
+                if (state == null) io.bandpilot.app.core.OpResult(false, "读取失败：${backend.lastError}")
+                else backend.restore(0, state)
+            }
+            presetStatus = result.detail
+            appendLog("恢复默认：${result.detail}"); setBusy(false); render()
+        }
+    }
+
+    private fun buildNrModeCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("SA / NSA 模式", "NR 工作模式偏好 · 经 QMI 下发"))
+        c.add(statusTv(nrModeStatus))
+        c.add(btnRowOf(
+            qmiButton("SA+NSA 自动", false) { nrModeSet(0) },
+            qmiButton("NSA only", false) { nrModeSet(1) },
+            qmiButton("SA only", true) { nrModeSet(2) },
+        ))
+        c.add(btnRowOf(qmiButton("读取当前模式", false) { nrModeRead() }))
+        return c
+    }
+
+    private fun nrModeRead() = runGuarded {
+        lifecycleScope.launch {
+            val mode = withContext(Dispatchers.IO) { QmiBackend(this@MainActivity).readNrMode() }
+            nrModeStatus = when (mode) {
+                0 -> "当前模式：SA+NSA 自动"
+                1 -> "当前模式：NSA only"
+                2 -> "当前模式：SA only"
+                else -> "当前模式读不到（基带未返回 NR 模式 TLV）"
+            }
+            render()
+        }
+    }
+
+    private fun nrModeSet(mode: Int) = runGuarded {
+        setBusy(true, "NR 模式下发中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            var snapshot: QmiState? = null
+            val result = withContext(Dispatchers.IO) {
+                snapshot = backend.readState(0)
+                backend.setNrMode(mode)
+            }
+            nrModeStatus = result.detail
+            appendLog(result.detail); setBusy(false); render()
+            if (result.ok) armWatchdog(snapshot)
+        }
+    }
+
+    private fun buildCellLockCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("小区锁（频段级近似）", "PCI 级小区锁是基带私有消息、无公开协议文档；这里把掩码收窄到目标小区频段"))
+        c.add(statusTv(cellLockStatus))
+        val list = cells.filter { it.band != null && (it.rat == "LTE" || it.rat == "NR") }.take(8)
+        if (list.isEmpty()) {
+            c.add(statusTv("暂无可锁小区（先刷新小区信息）"))
+        } else {
+            for (cell in list) {
+                val label = "${if (cell.registered) "服务" else "邻区"} ${cell.rat} ${if (cell.rat == "NR") "n" else "B"}${cell.band}" +
+                    " · PCI ${cell.pci ?: "-"} · 频点 ${cell.arfcn ?: "-"} · RSRP ${cell.rsrp ?: "-"}"
+                c.add(btnRowOf(qmiButton("锁 $label", cell.registered) { confirmCellLock(cell) }))
+            }
+        }
+        c.add(btnRowOf(qmiButton("解除小区锁（恢复快照）", false) { cellUnlock() }))
+        return c
+    }
+
+    private fun confirmCellLock(cell: CellSample) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("锁到该小区频段？")
+            .setMessage("${cell.rat} ${if (cell.rat == "NR") "n" else "B"}${cell.band} · PCI ${cell.pci ?: "-"} · 频点 ${cell.arfcn ?: "-"}\n掩码收窄到该频段，锁错可能掉网；看门狗开着会 45 秒自动恢复，也可手动解除。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("锁定") { _, _ -> cellLock(cell) }
+            .show()
+    }
+
+    private fun cellLock(cell: CellSample) = runGuarded {
+        val band = cell.band ?: return@runGuarded
+        setBusy(true, "小区锁下发中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            var snapshot: QmiState? = null
+            val result = withContext(Dispatchers.IO) {
+                snapshot = backend.readState(0)
+                if (cell.rat == "LTE") backend.apply(0, setOf(band), qmiSaSel.toSet(), qmiNsaSel.toSet())
+                else backend.apply(0, qmiLteSel.toSet(), setOf(band), setOf(band))
+            }
+            if (result.ok) cellLockSnapshot = snapshot
+            cellLockStatus = if (result.ok)
+                "已锁 ${cell.rat} ${if (cell.rat == "NR") "n" else "B"}$band（目标 PCI ${cell.pci ?: "-"} · 频点 ${cell.arfcn ?: "-"}，频段级近似）"
+            else result.detail
+            appendLog(cellLockStatus); setBusy(false); render()
+            if (result.ok) armWatchdog(snapshot)
+        }
+    }
+
+    private fun cellUnlock() = runGuarded {
+        setBusy(true, "解除小区锁中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            val snap = cellLockSnapshot
+            val result = withContext(Dispatchers.IO) {
+                when {
+                    snap != null && snap.lte.isNotEmpty() && snap.nrSa.isNotEmpty() && snap.nrNsa.isNotEmpty() ->
+                        backend.apply(0, snap.lte, snap.nrSa, snap.nrNsa)
+                    snap != null -> backend.restore(0, snap)
+                    else -> {
+                        val state = qmiState ?: backend.readState(0)
+                        if (state == null) io.bandpilot.app.core.OpResult(false, "无快照且读取失败：${backend.lastError}")
+                        else backend.restore(0, state)
+                    }
+                }
+            }
+            if (result.ok) cellLockSnapshot = null
+            cellLockStatus = if (result.ok) "小区锁已解除" else result.detail
+            appendLog(cellLockStatus); setBusy(false); render()
+        }
+    }
+
+    private fun buildLiveCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("实时信号", "服务/邻区每秒刷新 · QMI 信号与载波聚合按需读"))
+        c.add(statusTv(liveSignalStatus))
+        val serving = cells.firstOrNull { it.registered } ?: cells.firstOrNull()
+        if (serving != null) {
+            c.add(statusTv(
+                "服务小区 ${serving.rat} ${serving.band?.let { if (serving.rat == "NR") "n$it" else "B$it" } ?: ""}" +
+                    " · PCI ${serving.pci ?: "-"} · 频点 ${serving.arfcn ?: "-"}\n" +
+                    "RSRP ${serving.rsrp ?: "-"} dBm · RSRQ ${serving.rsrq ?: "-"} dB · SINR ${serving.sinr ?: "-"} dB",
+            ))
+        }
+        val neighbors = cells.filter { !it.registered }.take(6)
+        if (neighbors.isNotEmpty()) {
+            c.add(statusTv("邻区：\n" + neighbors.joinToString("\n") {
+                "${it.rat} ${it.band?.let { b -> if (it.rat == "NR") "n$b" else "B$b" } ?: ""} · PCI ${it.pci ?: "-"} · 频点 ${it.arfcn ?: "-"} · RSRP ${it.rsrp ?: "-"}"
+            }))
+        }
+        c.add(btnRowOf(
+            qmiButton(if (liveOn) "暂停实时刷新" else "开始实时刷新（1秒）", liveOn) {
+                liveOn = !liveOn
+                if (liveOn) startLiveLoop() else liveSignalStatus = "实时刷新已暂停"
+                render()
+            },
+            qmiButton("读 QMI 信号+CA", false) { liveQmiRead() },
+        ))
+        return c
+    }
+
+    private fun startLiveLoop() {
+        if (liveLoopRunning) return
+        liveLoopRunning = true
+        lifecycleScope.launch {
+            while (liveOn && !isFinishing) {
+                val snap = withContext(Dispatchers.IO) { monitor.snapshot(tables) }
+                if (snap.isNotEmpty()) cells = snap
+                signalHistory.record(cells.firstOrNull { it.registered } ?: cells.firstOrNull())
+                if (tab == 1) render()
+                kotlinx.coroutines.delay(1_000)
+            }
+            liveLoopRunning = false
+        }
+    }
+
+    private fun liveQmiRead() = runGuarded {
+        setBusy(true, "QMI 信号读取中…")
+        lifecycleScope.launch {
+            val backend = QmiBackend(this@MainActivity)
+            liveSignalStatus = withContext(Dispatchers.IO) {
+                backend.readSignal() + "\n" + backend.readCa()
+            }
+            setBusy(false); render()
+        }
+    }
+
+    private fun buildHistoryCard(): GlassCard {
+        val c = card(bottomMargin = 12)
+        c.add(cardHeader("信号历史曲线", "RSRP 蓝 / RSRQ 橙 / SINR 绿 · 本地记录，实时刷新时采样"))
+        val pts = signalHistory.window(historyMinutes)
+        c.add(statusTv(
+            if (pts.size < 2) "记录不足：开启实时刷新后开始采样（已记录 ${pts.size} 点）"
+            else "近 $historyMinutes 分钟 · ${pts.size} 点 · 最新 RSRP ${pts.last().rsrp ?: "-"} / RSRQ ${pts.last().rsrq ?: "-"} / SINR ${pts.last().sinr ?: "-"}",
+        ))
+        val chart = io.bandpilot.app.core.SignalChartView(this).apply { points = pts }
+        c.add(chart.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(140)).apply {
+                topMargin = dp(10)
+            }
+        })
+        c.add(btnRowOf(
+            qmiButton("10 分钟", historyMinutes == 10) { historyMinutes = 10; render() },
+            qmiButton("1 小时", historyMinutes == 60) { historyMinutes = 60; render() },
+        ))
+        return c
     }
 
     private fun renderCellsPage() {

@@ -138,7 +138,7 @@ class QmiBackend(private val ctx: Context) {
     var lastError: String = ""
         private set
 
-    private fun request(service: Int, sim: Int, msgidHex: String, tlvHex: String): String? {
+    fun request(service: Int, sim: Int, msgidHex: String, tlvHex: String): String? {
         if (!RootShell.isRoot()) {
             lastError = "QMI 通道需要 root 授权"
             return null
@@ -220,5 +220,115 @@ class QmiBackend(private val ctx: Context) {
             return OpResult(false, "未读到硬件支持频段，拒绝盲写恢复；请先点「读取当前」或用 qcom-band-menu 恢复")
         }
         return apply(sim, state.hwLte, state.hwNr, state.hwNr)
+    }
+
+    // ---- fast-qmi2 新增：QCI / 信号 / CA / NR 模式 / RAT（clean-room，协议事实见文件头） ----
+
+    private fun u32le(b: ByteArray, off: Int): Long {
+        if (off + 4 > b.size) return -1
+        return (b[off].toLong() and 0xff) or ((b[off + 1].toLong() and 0xff) shl 8) or
+            ((b[off + 2].toLong() and 0xff) shl 16) or ((b[off + 3].toLong() and 0xff) shl 24)
+    }
+    private fun i16le(b: ByteArray, off: Int): Int {
+        if (off + 2 > b.size) return Int.MIN_VALUE
+        val v = (b[off].toInt() and 0xff) or ((b[off + 1].toInt() and 0xff) shl 8)
+        return if (v >= 0x8000) v - 0x10000 else v
+    }
+    private fun u16le(b: ByteArray, off: Int): Int =
+        if (off + 2 > b.size) -1 else (b[off].toInt() and 0xff) or ((b[off + 1].toInt() and 0xff) shl 8)
+
+    /**
+     * QCI 等级显示：WDS(服务1) Get Current Settings 0x002D，请求全部设置，
+     * 解析 LTE QoS Parameters TLV 0x2E（QCI u8 + GBR/MBR 下行/上行 u32，单位 bit/s）。
+     * 只读；QCI 由运营商核心网分配，终端不可改。读不到返回说明文本，不编造。
+     */
+    fun readQci(): String {
+        val req = QmiProtocol.tlv(0x10, byteArrayOf(-1, -1, -1, -1))
+        val resp = request(1, -1, "002D", QmiProtocol.bytesToHex(req))
+            ?: return "QCI 读不到：WDS 无响应（$lastError）。QCI 由运营商分配，终端不可改。"
+        val tlvs = QmiProtocol.parseTlvs(resp)
+        if (!QmiProtocol.resultOk(tlvs)) return "QCI 读不到：基带拒绝 WDS 读取。QCI 由运营商分配，终端不可改。"
+        val lte = tlvs[0x2E]
+        if (lte != null && lte.size >= 17) {
+            val qci = lte[0].toInt() and 0xff
+            fun mbps(v: Long) = if (v <= 0) "未设置" else "%.1f Mbps".format(v / 1_000_000.0)
+            return "QCI $qci（LTE 承载，运营商分配，不可改）\n" +
+                "GBR 下行 ${mbps(u32le(lte, 1))} · MBR 下行 ${mbps(u32le(lte, 5))}\n" +
+                "GBR 上行 ${mbps(u32le(lte, 9))} · MBR 上行 ${mbps(u32le(lte, 13))}"
+        }
+        val umts = tlvs[0x17]
+        if (umts != null && umts.size >= 17) {
+            return "当前为 UMTS 承载 QoS（无 LTE QCI）：流量等级 ${umts[0].toInt() and 0xff}，" +
+                "最大下行 ${u32le(umts, 5)} bit/s。QCI 由运营商分配，不可改。"
+        }
+        return "QCI 读不到：响应里没有 LTE QoS 参数（可能在 5G SA 承载或基带不暴露）。QCI/5QI 由运营商分配，终端不可改。"
+    }
+
+    /** NAS Get Signal Info 0x004F：LTE TLV 0x14 / NR TLV 0x17。 */
+    fun readSignal(): String {
+        val resp = request(3, 0, "004F", "-") ?: return "QMI 信号读不到：$lastError"
+        val tlvs = QmiProtocol.parseTlvs(resp)
+        if (!QmiProtocol.resultOk(tlvs)) return "QMI 信号读不到：基带拒绝"
+        val parts = mutableListOf<String>()
+        tlvs[0x14]?.let { b ->
+            if (b.size >= 6) parts += "LTE RSSI ${b[0].toInt()} dBm · RSRQ ${b[1].toInt()} dB · RSRP ${i16le(b, 2)} dBm · SNR ${i16le(b, 4) / 10.0} dB"
+        }
+        tlvs[0x17]?.let { b ->
+            if (b.size >= 4) parts += "NR RSRP ${i16le(b, 0)} dBm · SNR ${i16le(b, 2) / 10.0} dB"
+        }
+        return if (parts.isEmpty()) "QMI 信号读不到：响应无 LTE/NR 信号 TLV" else parts.joinToString("\n")
+    }
+
+    /** NAS Get LTE Cphy CA Info 0x00AC：PCell TLV 0x13 / SCell TLV 0x12。 */
+    fun readCa(): String {
+        val resp = request(3, 0, "00AC", "-") ?: return "载波聚合读不到：$lastError"
+        val tlvs = QmiProtocol.parseTlvs(resp)
+        if (!QmiProtocol.resultOk(tlvs)) return "载波聚合读不到：基带拒绝（可能未聚合或不支持）"
+        fun cell(b: ByteArray?, name: String): String? {
+            if (b == null || b.size < 8) return null
+            return "$name PCI ${u16le(b, 0)} · EARFCN ${u16le(b, 2)} · 带宽码 ${u32le(b, 4)}"
+        }
+        val p = cell(tlvs[0x13], "PCell")
+        val s = cell(tlvs[0x12], "SCell")
+        return when {
+            p != null && s != null -> "LTE CA 聚合中\n$p\n$s"
+            p != null -> "未见 SCell（单载波）\n$p"
+            else -> "载波聚合读不到：响应无 PCell 信息"
+        }
+    }
+
+    /** NR 模式读：NAS 0x0034 TLV 0x2B（4 字节，0=SA+NSA 1=NSA only 2=SA only）。 */
+    fun readNrMode(): Int? {
+        val resp = request(3, 0, "0034", "-") ?: return null
+        val tlvs = QmiProtocol.parseTlvs(resp)
+        val v = tlvs[0x2B] ?: return null
+        if (v.size < 4) return null
+        return u32le(v, 0).toInt().takeIf { it in 0..2 }
+    }
+
+    /** NR 模式写：NAS 0x0033 TLV 0x2E + change duration 永久。 */
+    fun setNrMode(mode: Int): OpResult {
+        if (mode !in 0..2) return OpResult(false, "NR 模式参数非法：$mode")
+        val tlvs = QmiProtocol.tlv(0x2E, byteArrayOf(mode.toByte(), 0, 0, 0)) +
+            QmiProtocol.tlv(0x17, byteArrayOf(1))
+        val resp = request(3, 0, "0033", QmiProtocol.bytesToHex(tlvs))
+            ?: return OpResult(false, "NR 模式写入失败：$lastError")
+        if (!QmiProtocol.resultOk(QmiProtocol.parseTlvs(resp)))
+            return OpResult(false, "基带拒绝 NR 模式写入（result TLV 非 0）")
+        val label = listOf("SA+NSA 自动", "NSA only", "SA only")[mode]
+        return OpResult(true, "NR 模式已下发：$label")
+    }
+
+    /** RAT 偏好写：NAS 0x0033 TLV 0x11（位图 GSM 0x04 / UMTS 0x08 / LTE 0x10 / NR 0x40）。 */
+    fun setRatMask(mask: Int): OpResult {
+        if (mask == 0) return OpResult(false, "已拦截：RAT 掩码为空会掉网")
+        val tlvs = QmiProtocol.tlv(0x11, byteArrayOf(
+            (mask and 0xff).toByte(), ((mask shr 8) and 0xff).toByte(), 0, 0)) +
+            QmiProtocol.tlv(0x17, byteArrayOf(1))
+        val resp = request(3, 0, "0033", QmiProtocol.bytesToHex(tlvs))
+            ?: return OpResult(false, "RAT 写入失败：$lastError")
+        if (!QmiProtocol.resultOk(QmiProtocol.parseTlvs(resp)))
+            return OpResult(false, "基带拒绝 RAT 写入（result TLV 非 0）")
+        return OpResult(true, "RAT 偏好已下发（掩码 0x${mask.toString(16)})")
     }
 }
